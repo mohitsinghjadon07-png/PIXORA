@@ -22,6 +22,13 @@ import {
 } from 'lucide-react';
 import Hero3D from './components/Hero3D.jsx';
 
+// AWS CONFIGURATION
+const UPLOAD_URL_ENDPOINT =
+  'https://gci3t7rpwc.execute-api.ap-south-1.amazonaws.com/upload-url';
+
+const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+const MAX_UPLOADS = 30;
+
 const categories = [
   'All',
   'Nature',
@@ -36,6 +43,7 @@ function Preloader({ onComplete }) {
 
   useEffect(() => {
     let value = 0;
+
     const interval = window.setInterval(() => {
       value = Math.min(value + Math.ceil(Math.random() * 13), 100);
       setProgress(value);
@@ -123,6 +131,7 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [uploadedPhotos, setUploadedPhotos] = useState([]);
   const [uploadMessage, setUploadMessage] = useState('');
+  const [isUploading, setIsUploading] = useState(false);
 
   const heroRef = useRef(null);
   const fileInputRef = useRef(null);
@@ -136,6 +145,7 @@ function App() {
         if (!response.ok) {
           throw new Error(`Could not load photos.json (${response.status})`);
         }
+
         return response.json();
       })
       .then((photos) => {
@@ -172,6 +182,7 @@ function App() {
   });
 
   const heroParallax = useTransform(scrollYProgress, [0, 1], [0, 110]);
+
   const heroContentParallax = useTransform(
     scrollYProgress,
     [0, 1],
@@ -185,6 +196,7 @@ function App() {
 
   const filteredPhotos = useMemo(() => {
     if (activeCategory === 'All') return allPhotos;
+
     if (activeCategory === 'Your Uploads') return uploadedPhotos;
 
     return allPhotos.filter(
@@ -212,6 +224,7 @@ function App() {
         if (index === -1 || filteredPhotos.length < 2) return;
 
         const direction = event.key === 'ArrowRight' ? 1 : -1;
+
         const nextIndex =
           (index + direction + filteredPhotos.length) %
           filteredPhotos.length;
@@ -239,63 +252,179 @@ function App() {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // Local browser image upload.
-  const handleUpload = (event) => {
+  // AWS S3 upload.
+  const handleUpload = async (event) => {
     const files = Array.from(event.target.files || []);
+
+    // Reset the input so the same file can be selected again.
+    event.target.value = '';
+
+    if (!files.length) return;
+
     const imageFiles = files.filter((file) =>
       file.type.startsWith('image/')
     );
 
     if (!imageFiles.length) {
-      setUploadMessage('Please choose an image file.');
-      event.target.value = '';
+      setUploadMessage('Please choose valid image files.');
       return;
     }
 
-    const remainingSlots = Math.max(0, 30 - uploadedPhotos.length);
-    const acceptedFiles = imageFiles.slice(0, remainingSlots);
-
-    if (!acceptedFiles.length) {
-      setUploadMessage(
-        'Upload limit reached (30 images). Remove an upload to add another.'
-      );
-      event.target.value = '';
-      return;
-    }
-
-    const newPhotos = acceptedFiles.map((file, index) => ({
-      id: `upload-${Date.now()}-${index}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}`,
-      title: file.name
-        .replace(/\.[^.]+$/, '')
-        .replace(/[-_]/g, ' '),
-      category: 'Your Uploads',
-      location: 'Added from your device',
-      image: URL.createObjectURL(file),
-      size: 'small',
-      uploaded: true,
-    }));
-
-    setUploadedPhotos((current) => [...current, ...newPhotos]);
-    setActiveCategory('Your Uploads');
-
-    setUploadMessage(
-      imageFiles.length > acceptedFiles.length
-        ? `${acceptedFiles.length} image(s) added. The gallery limit is 30 uploads.`
-        : `${acceptedFiles.length} image(s) added to your collection.`
+    const oversizedFiles = imageFiles.filter(
+      (file) => file.size > MAX_FILE_SIZE
     );
 
-    event.target.value = '';
+    const validFiles = imageFiles.filter(
+      (file) => file.size <= MAX_FILE_SIZE
+    );
+
+    if (oversizedFiles.length) {
+      setUploadMessage(
+        `${oversizedFiles.length} file(s) exceeded the 10 MB limit and were skipped.`
+      );
+    }
+
+    const remainingSlots = Math.max(
+      0,
+      MAX_UPLOADS - uploadedPhotos.length
+    );
+
+    const acceptedFiles = validFiles.slice(0, remainingSlots);
+
+    if (!acceptedFiles.length) {
+      if (remainingSlots === 0) {
+        setUploadMessage(
+          'Upload limit reached (30 images). Remove a preview to add another.'
+        );
+      }
+
+      return;
+    }
+
+    setIsUploading(true);
+
+    const successfulUploads = [];
+    const failedUploads = [];
+
+    try {
+      for (let index = 0; index < acceptedFiles.length; index++) {
+        const file = acceptedFiles[index];
+
+        setUploadMessage(
+          `Uploading ${index + 1}/${acceptedFiles.length}: ${file.name}`
+        );
+
+        try {
+          // STEP 1: Request a presigned URL from AWS API Gateway.
+          const urlResponse = await fetch(UPLOAD_URL_ENDPOINT, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              fileName: file.name,
+              contentType: file.type,
+            }),
+          });
+
+          if (!urlResponse.ok) {
+            throw new Error(
+              `Could not generate upload URL (${urlResponse.status})`
+            );
+          }
+
+          let responseData = await urlResponse.json();
+
+          // Support Lambda proxy responses with JSON inside body.
+          if (typeof responseData.body === 'string') {
+            responseData = JSON.parse(responseData.body);
+          } else if (
+            responseData.body &&
+            typeof responseData.body === 'object'
+          ) {
+            responseData = responseData.body;
+          }
+
+          const { uploadUrl, key } = responseData;
+
+          if (!uploadUrl || !key) {
+            throw new Error(
+              'The server returned an invalid upload response.'
+            );
+          }
+
+          // STEP 2: Upload directly to private AWS S3.
+          const s3Response = await fetch(uploadUrl, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': file.type,
+            },
+            body: file,
+          });
+
+          if (!s3Response.ok) {
+            throw new Error(
+              `S3 upload failed (${s3Response.status})`
+            );
+          }
+
+          // STEP 3: Create a temporary local preview.
+          successfulUploads.push({
+            id: `upload-${Date.now()}-${index}-${Math.random()
+              .toString(36)
+              .slice(2, 8)}`,
+            title: file.name
+              .replace(/\.[^.]+$/, '')
+              .replace(/[-_]/g, ' '),
+            category: 'Your Uploads',
+            location: 'Uploaded to private AWS S3',
+            image: URL.createObjectURL(file),
+            s3Key: key,
+            size: 'small',
+            uploaded: true,
+          });
+        } catch (error) {
+          console.error(`Upload failed for ${file.name}:`, error);
+          failedUploads.push(file.name);
+        }
+      }
+
+      if (successfulUploads.length) {
+        setUploadedPhotos((current) => [
+          ...current,
+          ...successfulUploads,
+        ]);
+
+        setActiveCategory('Your Uploads');
+      }
+
+      if (failedUploads.length && successfulUploads.length) {
+        setUploadMessage(
+          `${successfulUploads.length} uploaded successfully. ${failedUploads.length} failed: ${failedUploads.join(', ')}`
+        );
+      } else if (failedUploads.length) {
+        setUploadMessage(
+          `Upload failed for: ${failedUploads.join(', ')}. Check API Gateway, Lambda and S3 configuration.`
+        );
+      } else {
+        setUploadMessage(
+          `${successfulUploads.length} image(s) uploaded successfully to AWS S3.`
+        );
+      }
+    } finally {
+      setIsUploading(false);
+    }
   };
 
+  // Remove a local preview.
+  // This does NOT delete the object from S3.
   const removeUpload = (photoId) => {
     setUploadedPhotos((current) => {
       const photoToRemove = current.find(
         (photo) => photo.id === photoId
       );
 
-      if (photoToRemove) {
+      if (photoToRemove?.image?.startsWith('blob:')) {
         URL.revokeObjectURL(photoToRemove.image);
       }
 
@@ -307,12 +436,15 @@ function App() {
     }
   };
 
+  // Lightbox navigation.
   const navigatePhoto = (direction) => {
     if (!selectedPhoto || filteredPhotos.length < 2) return;
 
     const index = filteredPhotos.findIndex(
       (photo) => photo.id === selectedPhoto.id
     );
+
+    if (index === -1) return;
 
     const nextIndex =
       (index + direction + filteredPhotos.length) %
@@ -321,7 +453,22 @@ function App() {
     setSelectedPhoto(filteredPhotos[nextIndex]);
   };
 
-  const openUpload = () => fileInputRef.current?.click();
+  const openUpload = () => {
+    if (!isUploading) {
+      fileInputRef.current?.click();
+    }
+  };
+
+  // Clean up temporary image previews when the component unmounts.
+  useEffect(() => {
+    return () => {
+      uploadedPhotos.forEach((photo) => {
+        if (photo.image?.startsWith('blob:')) {
+          URL.revokeObjectURL(photo.image);
+        }
+      });
+    };
+  }, [uploadedPhotos]);
 
   return (
     <div className="app">
@@ -339,6 +486,7 @@ function App() {
         type="file"
         accept="image/*"
         multiple
+        disabled={isUploading}
         onChange={handleUpload}
         aria-label="Choose images to upload"
       />
@@ -363,8 +511,10 @@ function App() {
             type="button"
             className="nav-upload"
             onClick={openUpload}
+            disabled={isUploading}
           >
-            <Upload size={14} /> Upload Images
+            <Upload size={14} />
+            {isUploading ? 'Uploading...' : 'Upload Images'}
           </button>
 
           <a href="#gallery" className="nav-cta">
@@ -394,6 +544,7 @@ function App() {
           />
 
           <div className="hero-overlay" />
+
           <Hero3D />
 
           <motion.div
@@ -439,6 +590,7 @@ function App() {
 
           <div className="hero-bottom">
             <span>01 — 08 / CURATED VISUAL STORIES</span>
+
             <a href="#gallery">
               SCROLL TO EXPLORE <ArrowDown size={14} />
             </a>
@@ -501,8 +653,10 @@ function App() {
               type="button"
               className="upload-button"
               onClick={openUpload}
+              disabled={isUploading}
             >
-              <Upload size={16} /> ADD YOUR PHOTOGRAPHS
+              <Upload size={16} />
+              {isUploading ? 'UPLOADING...' : 'ADD YOUR PHOTOGRAPHS'}
             </button>
           </div>
 
@@ -585,7 +739,7 @@ function App() {
                         type="button"
                         className="remove-upload"
                         aria-label={`Remove ${photo.title}`}
-                        title="Remove upload"
+                        title="Remove preview"
                         onClick={(event) => {
                           event.stopPropagation();
                           removeUpload(photo.id);
@@ -614,7 +768,9 @@ function App() {
           {filteredPhotos.length === 0 && (
             <div className="empty-gallery">
               <Camera size={30} />
+
               <h3>Your collection starts here.</h3>
+
               <p>
                 Upload photographs from your device to see them in this space.
               </p>
@@ -623,6 +779,7 @@ function App() {
                 type="button"
                 className="upload-button"
                 onClick={openUpload}
+                disabled={isUploading}
               >
                 <Upload size={16} /> UPLOAD PHOTOS
               </button>
@@ -630,8 +787,8 @@ function App() {
           )}
 
           <p className="upload-note">
-            Your uploads are currently available in this browser session only.
-            Cloud storage will be added with the AWS S3 integration.
+            Your photographs are uploaded to private AWS S3 storage.
+            Previews remain available in this browser session.
           </p>
         </section>
 
